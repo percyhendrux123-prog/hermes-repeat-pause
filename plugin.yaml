@@ -3,7 +3,7 @@ version: 0.1.0
 manifest_version: 2
 api_version: 1
 description: Adds a notice to repeated agent-backed cron results and holds later identical deliveries without changing the schedule.
-author: P. K. Stewart
+author: Deploy Axiom
 license: MIT
 requires_hermes: ">=0.22.5"
 platforms: [macos, linux]
