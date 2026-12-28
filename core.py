@@ -43,7 +43,7 @@ _UNHELD_NOTICE = (
 
 _CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?"
 _OFFSET = r"(?:z|[+-]\d{2}(?::?\d{2})?)"
-_URL = re.compile(r"(https?://\S+)")
+_URL = re.compile(r"(https?://\S+)", re.IGNORECASE)
 _VOLATILE = re.compile(
     rf"(?<!\w)(?:\d{{4}}-\d{{2}}-\d{{2}}(?:[t ]{_CLOCK}{_OFFSET}?)?)(?!\w)"
     rf"|(?<!\w){_CLOCK}(?:[ \t]*[ap]\.?m\.?)?(?!\w)"
@@ -61,12 +61,12 @@ class Settings:
 
 
 def fingerprint(response, ignore_numbers=True):
-    text = response.lower()
-    if ignore_numbers:
-        # A number inside a link or after "#" names a thing, so it stays.
-        parts = _URL.split(text)
+    # A link stays exactly as written: /June and /june, or /41 and /42, can be different things.
+    parts = _URL.split(response)
+    parts[::2] = [part.lower() for part in parts[::2]]
+    if ignore_numbers:  # a number after "#" names a thing too, so it stays
         parts[::2] = [_VOLATILE.sub(" ", part) for part in parts[::2]]
-        text = "".join(parts)
+    text = "".join(parts)
     return hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
 
 

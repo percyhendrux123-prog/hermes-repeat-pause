@@ -138,6 +138,7 @@ def register(ctx):
         # bookkeeping waits its turn off the hook thread, so jobs that end together all
         # get recorded. Capture the run context so profile-scoped paths still resolve.
         done, cancelled = threading.Event(), threading.Event()
+        deadline = time.monotonic() + _STATE_WAIT  # waiting for the slot and for the work share it
         context = copy_context()
         result = None
 
@@ -163,7 +164,7 @@ def register(ctx):
             if not finish:
                 storage_slot.release()
             raise
-        if done.wait(_STATE_WAIT):
+        if done.wait(max(0, deadline - time.monotonic())):
             return result
         cancelled.set()
         return None

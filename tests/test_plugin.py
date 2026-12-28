@@ -236,6 +236,35 @@ class PluginTests(unittest.TestCase):
         self.assertIsNone(self.run_turn("A"))
         self.assertEqual(self.rows()["daily_watch"]["streak"], 1)
 
+    def test_waiting_for_the_slot_and_for_the_work_share_one_budget(self):
+        self.plugin._STATE_WAIT = 1.0
+        store, hooks = self.plugin.core.Store, self.ctx.hooks
+        first, release = threading.Event(), threading.Event()
+        read = store._read
+
+        def slow_read(instance, fd):
+            if not first.is_set():
+                first.set()
+                time.sleep(0.4)  # the first reply keeps the slot for a while
+            else:
+                release.wait(5)  # the second one gets it, then never hears back
+            return read(instance, fd)
+
+        payloads = [dict(session_id=f"cron_{job}_20261121_999999", platform="cron") for job in ("one", "two")]
+        for payload in payloads:
+            hooks["on_session_start"](**payload)
+        with mock.patch.object(store, "_read", slow_read):
+            other = threading.Thread(target=hooks["transform_llm_output"], kwargs=dict(payloads[0], response_text="A"))
+            other.start()
+            self.assertTrue(first.wait(5))
+            started = time.monotonic()
+            self.assertIsNone(hooks["transform_llm_output"](**payloads[1], response_text="A"))
+            elapsed = time.monotonic() - started
+            release.set()
+            other.join(5)
+        self.assertGreater(elapsed, 0.8)  # it did get the slot and waited for the work
+        self.assertLess(elapsed, 1.25)
+
     def test_missed_streak_break_cannot_hold_the_next_report(self):
         self.assertLessEqual(self.budget, 0.05)
         self.plugin._STATE_WAIT = self.budget

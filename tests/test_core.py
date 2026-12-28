@@ -60,6 +60,11 @@ class RepeatDecisionTests(unittest.TestCase):
                 self.assertEqual(core.fingerprint(first), core.fingerprint(second))
                 self.assertNotEqual(core.fingerprint(first, False), core.fingerprint(second, False))
         self.assertEqual(core.fingerprint("  New\tITEMS  ", False), core.fingerprint("new items", False))
+        for numbers in (True, False):  # a link is compared as written, the words around it are not
+            same = core.fingerprint("New file https://example.test/reports/June 3", numbers)
+            self.assertEqual(same, core.fingerprint("NEW FILE  https://example.test/reports/June 3", numbers))
+            for other in ("https://example.test/reports/june", "HTTPS://example.test/reports/June"):
+                self.assertNotEqual(same, core.fingerprint("New file " + other + " 3", numbers))
         self.assertNotEqual(core.fingerprint("rack12"), core.fingerprint("rack14"))
         self.assertNotEqual(core.fingerprint("version v1.2"), core.fingerprint("version v1.3"))
 

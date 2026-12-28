@@ -6,7 +6,7 @@
 
 When an agent-backed cron job produces the same result three runs in a row, repeat-pause appends one notice to the third result. Later matches request Hermes's `[SILENT]` delivery behavior. When the result changes, it goes through normally and a new streak starts. **The job keeps running.** The plugin never pauses, edits, or removes it. The default notice shows the `hermes cron pause <job_id>` command for an operator who wants to stop the schedule.
 
-Comparison lowercases text and collapses whitespace. By default it also ignores ISO calendar dates and timestamps, clock times, and standalone numbers. That groups reports such as `12 new items at 09:00` and `14 new items at 10:00`. Numbers inside an `http(s)` link and numbers right after `#` are kept, so `pull/12` and `pull/13` differ. **A report where only a count changed is treated as a repeat**: `Disk 45% full` and `Disk 99% full` match. Set `ignore_numbers: false` if the numbers or timestamps are the point of the report.
+Comparison lowercases text and collapses whitespace. An `http(s)` link is compared exactly as written, capitals included. By default it also ignores ISO calendar dates and timestamps, clock times, and standalone numbers. That groups reports such as `12 new items at 09:00` and `14 new items at 10:00`. Numbers inside an `http(s)` link and numbers right after `#` are kept, so `pull/12` and `pull/13` differ. **A report where only a count changed is treated as a repeat**: `Disk 45% full` and `Disk 99% full` match. Set `ignore_numbers: false` if the numbers or timestamps are the point of the report.
 
 A reply is delivered, and the streak starts over, when:
 
@@ -49,7 +49,7 @@ All settings are optional under `plugins.entries.repeat-pause.settings` in `conf
 | --- | --- | --- |
 | `threshold` | `3` | Matching runs before the notice; values below 2 are treated as 2. |
 | `hold_repeats` | `true` | If `false`, keep delivering after the notice. The default notice then leaves out the sentence about holding; a custom `notice` is used as written. |
-| `ignore_numbers` | `true` | Ignore standalone numbers and dates/times when comparing, except numbers in links and after `#`. If `false`, only case and whitespace are normalized. |
+| `ignore_numbers` | `true` | Ignore standalone numbers and dates/times when comparing, except numbers in links and after `#`. If `false`, only case (outside links) and whitespace are normalized. |
 | `notice` | See below | Text appended once per streak. `{n}` is the streak length; `{job_id}` is the job ID. |
 | `state_dir` | `<HERMES_HOME>/repeat-pause` | State location for the active profile. Relative paths are relative to its Hermes home; the parent must already exist. Give each profile a separate path if overriding the default. |
 | `forget_days` | `30` | Ignore rows last seen more than this many days ago. Nonnegative integer. |
