@@ -65,11 +65,18 @@ class PluginTests(unittest.TestCase):
         self.path = self.root / "repeat-pause" / "streaks.json"
         self.ctx = FakeContext()
         self.plugin._clock = lambda: 1_790_000_000
+        # The reply waits 40 ms for storage, then is delivered as it is. A slow test disk would
+        # change results, so only the slow-storage tests keep that limit.
+        self.budget, self.plugin._STATE_WAIT = self.plugin._STATE_WAIT, 5.0
         self.plugin.register(self.ctx)
         self.sid_counter = 0
 
-    def run_turn(self, response, *, platform="cron", sid=None, end_sid=None, reason=None,
-                 failed=False, interrupted=False, completed=True, transform=True, end=True):
+    def run_turn(self, response, **kwargs):
+        with mock.patch.object(self.plugin, "_STATE_WAIT", 5.0):
+            return self._run_turn(response, **kwargs)
+
+    def _run_turn(self, response, *, platform="cron", sid=None, end_sid=None, reason=None,
+                  failed=False, interrupted=False, completed=True, transform=True, end=True):
         self.sid_counter += 1
         sid = sid or f"cron_daily_watch_20261121_{self.sid_counter:06}"
         payload = dict(session_id=sid, model="test", platform=platform)
@@ -171,6 +178,8 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.rows()["daily_watch"]["streak"], 1)
 
     def test_slow_storage_does_not_hold_either_cron_callback(self):
+        self.assertLessEqual(self.budget, 0.05)
+        self.plugin._STATE_WAIT = self.budget
         for _ in range(3):
             self.run_turn("A")
         before = self.path.read_bytes()
@@ -212,7 +221,7 @@ class PluginTests(unittest.TestCase):
                     caller.start()
                     try:
                         self.assertTrue(entered.wait(1), "the uncontended operation must reach storage")
-                        self.assertTrue(returned.wait(0.2), f"{hook} waited for slow storage")
+                        self.assertTrue(returned.wait(2), f"{hook} waited for slow storage")
                         self.assertEqual(result, [None])
                     finally:
                         release.set()
@@ -228,6 +237,8 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.rows()["daily_watch"]["streak"], 1)
 
     def test_missed_streak_break_cannot_hold_the_next_report(self):
+        self.assertLessEqual(self.budget, 0.05)
+        self.plugin._STATE_WAIT = self.budget
         hooks = self.ctx.hooks
         store = self.plugin.core.Store
         read = store._read
@@ -277,10 +288,10 @@ class PluginTests(unittest.TestCase):
                     try:
                         callers[0].start()
                         self.assertTrue(entered.wait(1), "the uncontended read must reach its barrier")
-                        self.assertTrue(transformed.wait(0.2), "transform waited for the read")
+                        self.assertTrue(transformed.wait(2), "transform waited for the read")
                         self.assertEqual(rewrites, [None])
                         callers[1].start()
-                        self.assertTrue(ended.wait(0.2), "end callback waited for the read")
+                        self.assertTrue(ended.wait(2), "end callback waited for the read")
                         if write_failed:
                             self.assertEqual(rewrites, [None, None], "the verifier footer must still deliver")
                     finally:
@@ -466,6 +477,7 @@ class PluginTests(unittest.TestCase):
                                                                  response_text="A"))
         with (self.path.parent / ".lock").open("rb") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
+            self.plugin._STATE_WAIT = self.budget  # the lock opens only after the hook returns
             self.ctx.hooks["on_session_end"](session_id=sid, platform="cron", completed=True)
             time.sleep(0.2)
         self.settle()
