@@ -24,22 +24,30 @@ LOCK_FILE = ".lock"
 MAX_JOBS = 2000
 _MAX_BYTES = 2 * 1024 * 1024
 _DAY = 86400
+_LOCK_WAIT = 0.020  # inside the transform hook's budget
+_FINISH_LOCK_WAIT = 2.0  # bookkeeping after the reply is settled
 _JOB_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,79}")
 _HASH = re.compile(r"[a-f0-9]{64}")
 _ROW_KEYS = {"fingerprint", "streak", "notified", "held", "last_seen"}
 _NO_FOLLOW = os.O_NOFOLLOW | os.O_NONBLOCK
 DEFAULT_NOTICE = (
     "This job has sent the same result {n} runs in a row. "
-    "Further identical results will be held until something changes. "
+    "Further matching results will be held until one differs. "
+    "To end it, pause the job: hermes cron pause {job_id}"
+)
+# The default when hold_repeats is off.
+_UNHELD_NOTICE = (
+    "This job has sent the same result {n} runs in a row. "
     "To end it, pause the job: hermes cron pause {job_id}"
 )
 
 _CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?"
 _OFFSET = r"(?:z|[+-]\d{2}(?::?\d{2})?)"
+_URL = re.compile(r"(https?://\S+)")
 _VOLATILE = re.compile(
     rf"(?<!\w)(?:\d{{4}}-\d{{2}}-\d{{2}}(?:[t ]{_CLOCK}{_OFFSET}?)?)(?!\w)"
     rf"|(?<!\w){_CLOCK}(?:[ \t]*[ap]\.?m\.?)?(?!\w)"
-    r"|(?<!\w)(?<!\d[.,])[-+−]?\d+(?:,\d{3})*(?:\.\d+)?(?!\w|[.,]\d)"
+    r"|(?<![\w#])(?<!\d[.,])[-+−]?\d+(?:,\d{3})*(?:\.\d+)?(?!\w|[.,]\d)"
 )
 
 
@@ -55,7 +63,10 @@ class Settings:
 def fingerprint(response, ignore_numbers=True):
     text = response.lower()
     if ignore_numbers:
-        text = _VOLATILE.sub(" ", text)
+        # A number inside a link or after "#" names a thing, so it stays.
+        parts = _URL.split(text)
+        parts[::2] = [_VOLATILE.sub(" ", part) for part in parts[::2]]
+        text = "".join(parts)
     return hashlib.sha256(" ".join(text.split()).encode("utf-8")).hexdigest()
 
 
@@ -73,7 +84,10 @@ def advance(previous, response, job_id, settings, now):
     held = previous.get("held", 0)
     rewrite = None
     if streak == settings.threshold and not notified:
-        notice = settings.notice.format(n=streak, job_id=job_id)
+        template = settings.notice
+        if not settings.hold_repeats and template == DEFAULT_NOTICE:
+            template = _UNHELD_NOTICE
+        notice = template.format(n=streak, job_id=job_id)
         if not notice.strip():
             raise ValueError("empty repeat notice")
         rewrite = response + "\n\n" + notice
@@ -134,7 +148,8 @@ def is_silent(response):
 
 
 def response_kind(response):
-    if (not isinstance(response, str) or not response.strip()
+    # A reply that sends a file is never comparable: the file can change under the same text.
+    if (not isinstance(response, str) or not response.strip() or "MEDIA:" in response
             or response.strip() == "(No response generated)"
             or any(line.strip() == FAILURE for line in response.splitlines())):
         return "failure"
@@ -203,12 +218,20 @@ class Store:
             raise OSError("not a readable, owned state file")
 
     @contextmanager
-    def _locked(self, dir_fd):
+    def _locked(self, dir_fd, wait=_LOCK_WAIT):
         # Never unlink this inode: other writers may already have it open.
         fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT | _NO_FOLLOW, 0o600, dir_fd=dir_fd)
         try:
             self._check_file(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.002)
             yield
         finally:
             os.close(fd)
@@ -259,6 +282,18 @@ class Store:
                 pass
             raise
         return True
+
+    def _write_or_forget(self, dir_fd, rows, *, cancelled=None):
+        try:
+            return self._write(dir_fd, rows, cancelled=cancelled)
+        except OSError:
+            # The old streak is now wrong. Removing it works on a full disk, and
+            # losing streaks only means reports are delivered.
+            try:
+                os.unlink(STATE_FILE, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            raise
 
     def _now(self):
         value = self.clock()
@@ -317,7 +352,7 @@ class Store:
         with self._directory(create=False) as dir_fd:
             if dir_fd is None:
                 return True
-            with self._locked(dir_fd):
+            with self._locked(dir_fd, _FINISH_LOCK_WAIT):
                 now = self._now()
                 rows = self._fresh(self._read(dir_fd), now)
                 previous = rows.get(job_id)
@@ -325,18 +360,18 @@ class Store:
                     return True
                 rows[job_id] = dict(previous, fingerprint=None, streak=0, notified=False, last_seen=now)
                 rows[job_id].pop("confirmed", None)
-                return self._write(dir_fd, rows, cancelled=cancelled)
+                return self._write_or_forget(dir_fd, rows, cancelled=cancelled)
 
     def confirm(self, job_id, previous, row):
         """Record a clean turn only if the state it compared against is still current."""
         with self._directory(create=False) as dir_fd:
             if dir_fd is None:
                 return
-            with self._locked(dir_fd):
+            with self._locked(dir_fd, _FINISH_LOCK_WAIT):
                 rows = self._fresh(self._read(dir_fd), self._now())
                 if rows.get(job_id) == previous:
                     self._put(rows, job_id, row)
-                    return self._write(dir_fd, rows)
+                    return self._write_or_forget(dir_fd, rows)
 
     def list_repeats(self):
         # Atomic replacement gives readers a complete snapshot without taking a lock.
@@ -352,7 +387,7 @@ class Store:
         with self._directory(create=False) as dir_fd:
             if dir_fd is None:
                 return False
-            with self._locked(dir_fd):
+            with self._locked(dir_fd, _FINISH_LOCK_WAIT):
                 rows = self._fresh(self._read(dir_fd), self._now())
                 if job_id not in rows:
                     return False

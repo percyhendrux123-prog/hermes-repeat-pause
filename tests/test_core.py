@@ -24,7 +24,7 @@ class RepeatDecisionTests(unittest.TestCase):
         self.assertIsNone(rewrite)
         entry, rewrite = self.next(entry, "A")
         self.assertEqual(rewrite, "A\n\nThis job has sent the same result 3 runs in a row. "
-                         "Further identical results will be held until something changes. "
+                         "Further matching results will be held until one differs. "
                          "To end it, pause the job: hermes cron pause watch")
         entry, rewrite = self.next(entry, "A")
         self.assertEqual(rewrite, "[SILENT]")
@@ -62,6 +62,19 @@ class RepeatDecisionTests(unittest.TestCase):
         self.assertEqual(core.fingerprint("  New\tITEMS  ", False), core.fingerprint("new items", False))
         self.assertNotEqual(core.fingerprint("rack12"), core.fingerprint("rack14"))
         self.assertNotEqual(core.fingerprint("version v1.2"), core.fingerprint("version v1.3"))
+
+    def test_numbers_that_name_a_different_thing_are_not_ignored(self):
+        pairs = (
+            ("New pull request: https://example.com/o/r/pull/12", "New pull request: https://example.com/o/r/pull/13"),
+            ("See http://example.com/?id=7", "See http://example.com/?id=8"),
+            ("Issue #41 was opened", "Issue #42 was opened"),
+        )
+        for first, second in pairs:
+            with self.subTest(first=first):
+                self.assertNotEqual(core.fingerprint(first), core.fingerprint(second))
+        # Counts and times beside a link or a tag are still ignored.
+        self.assertEqual(core.fingerprint("3 open at 09:00 https://example.com/q #4"),
+                         core.fingerprint("5 open at 10:00 https://example.com/q #4"))
 
     def test_threshold_and_notice_placeholders_keep_original_body(self):
         self.settings = core.Settings(threshold=2, notice="{job_id}: {n} repeats")

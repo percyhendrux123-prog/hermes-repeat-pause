@@ -1,5 +1,5 @@
 name: repeat-pause
-version: 0.1.0
+version: 0.1.1
 manifest_version: 2
 api_version: 1
 description: Adds a notice to repeated agent-backed cron results and holds later identical deliveries without changing the schedule.
@@ -25,10 +25,10 @@ config_schema:
   ignore_numbers:
     type: boolean
     default: true
-    description: Ignore standalone numbers, ISO dates and times, and clock times when comparing.
+    description: Ignore standalone numbers, ISO dates and times, and clock times when comparing. Numbers in links and after "#" still count.
   notice:
     type: string
-    default: "This job has sent the same result {n} runs in a row. Further identical results will be held until something changes. To end it, pause the job: hermes cron pause {job_id}"
+    default: "This job has sent the same result {n} runs in a row. Further matching results will be held until one differs. To end it, pause the job: hermes cron pause {job_id}"
     description: Text appended once per streak, with {n} and {job_id} placeholders.
   state_dir:
     type: string
