@@ -1,4 +1,6 @@
 import ast
+import errno
+import fcntl
 import importlib.util
 import json
 import os
@@ -6,6 +8,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -62,11 +65,18 @@ class PluginTests(unittest.TestCase):
         self.path = self.root / "repeat-pause" / "streaks.json"
         self.ctx = FakeContext()
         self.plugin._clock = lambda: 1_790_000_000
+        # The reply waits 40 ms for storage, then is delivered as it is. A slow test disk would
+        # change results, so only the slow-storage tests keep that limit.
+        self.budget, self.plugin._STATE_WAIT = self.plugin._STATE_WAIT, 5.0
         self.plugin.register(self.ctx)
         self.sid_counter = 0
 
-    def run_turn(self, response, *, platform="cron", sid=None, end_sid=None, reason=None,
-                 failed=False, interrupted=False, completed=True, transform=True, end=True):
+    def run_turn(self, response, **kwargs):
+        with mock.patch.object(self.plugin, "_STATE_WAIT", 5.0):
+            return self._run_turn(response, **kwargs)
+
+    def _run_turn(self, response, *, platform="cron", sid=None, end_sid=None, reason=None,
+                  failed=False, interrupted=False, completed=True, transform=True, end=True):
         self.sid_counter += 1
         sid = sid or f"cron_daily_watch_20261121_{self.sid_counter:06}"
         payload = dict(session_id=sid, model="test", platform=platform)
@@ -168,6 +178,8 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.rows()["daily_watch"]["streak"], 1)
 
     def test_slow_storage_does_not_hold_either_cron_callback(self):
+        self.assertLessEqual(self.budget, 0.05)
+        self.plugin._STATE_WAIT = self.budget
         for _ in range(3):
             self.run_turn("A")
         before = self.path.read_bytes()
@@ -209,7 +221,7 @@ class PluginTests(unittest.TestCase):
                     caller.start()
                     try:
                         self.assertTrue(entered.wait(1), "the uncontended operation must reach storage")
-                        self.assertTrue(returned.wait(0.2), f"{hook} waited for slow storage")
+                        self.assertTrue(returned.wait(2), f"{hook} waited for slow storage")
                         self.assertEqual(result, [None])
                     finally:
                         release.set()
@@ -224,7 +236,38 @@ class PluginTests(unittest.TestCase):
         self.assertIsNone(self.run_turn("A"))
         self.assertEqual(self.rows()["daily_watch"]["streak"], 1)
 
+    def test_waiting_for_the_slot_and_for_the_work_share_one_budget(self):
+        self.plugin._STATE_WAIT = 1.0
+        store, hooks = self.plugin.core.Store, self.ctx.hooks
+        first, release = threading.Event(), threading.Event()
+        read = store._read
+
+        def slow_read(instance, fd):
+            if not first.is_set():
+                first.set()
+                time.sleep(0.4)  # the first reply keeps the slot for a while
+            else:
+                release.wait(5)  # the second one gets it, then never hears back
+            return read(instance, fd)
+
+        payloads = [dict(session_id=f"cron_{job}_20261121_999999", platform="cron") for job in ("one", "two")]
+        for payload in payloads:
+            hooks["on_session_start"](**payload)
+        with mock.patch.object(store, "_read", slow_read):
+            other = threading.Thread(target=hooks["transform_llm_output"], kwargs=dict(payloads[0], response_text="A"))
+            other.start()
+            self.assertTrue(first.wait(5))
+            started = time.monotonic()
+            self.assertIsNone(hooks["transform_llm_output"](**payloads[1], response_text="A"))
+            elapsed = time.monotonic() - started
+            release.set()
+            other.join(5)
+        self.assertGreater(elapsed, 0.8)  # it did get the slot and waited for the work
+        self.assertLess(elapsed, 1.25)
+
     def test_missed_streak_break_cannot_hold_the_next_report(self):
+        self.assertLessEqual(self.budget, 0.05)
+        self.plugin._STATE_WAIT = self.budget
         hooks = self.ctx.hooks
         store = self.plugin.core.Store
         read = store._read
@@ -274,10 +317,10 @@ class PluginTests(unittest.TestCase):
                     try:
                         callers[0].start()
                         self.assertTrue(entered.wait(1), "the uncontended read must reach its barrier")
-                        self.assertTrue(transformed.wait(0.2), "transform waited for the read")
+                        self.assertTrue(transformed.wait(2), "transform waited for the read")
                         self.assertEqual(rewrites, [None])
                         callers[1].start()
-                        self.assertTrue(ended.wait(0.2), "end callback waited for the read")
+                        self.assertTrue(ended.wait(2), "end callback waited for the read")
                         if write_failed:
                             self.assertEqual(rewrites, [None, None], "the verifier footer must still deliver")
                     finally:
@@ -286,6 +329,7 @@ class PluginTests(unittest.TestCase):
                             if thread.ident is not None:
                                 thread.join(2)
                                 self.assertFalse(thread.is_alive())
+                        self.settle()  # bookkeeping that waited its turn runs now, not never
 
                 if write_failed:
                     hooks["on_session_end"](**payload, completed=True)
@@ -398,10 +442,128 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.ctx.tools, {})
         self.assertNotIn("provides_tools:", manifest)
 
+    def job_record(self, get_job):
+        jobs = ModuleType("cron.jobs")
+        jobs.get_job = get_job
+        patcher = mock.patch.dict(sys.modules, {"cron.jobs": jobs})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def settle(self):
+        for thread in threading.enumerate():
+            if thread.name == "repeat-pause-state":
+                thread.join(5)
+
+    def test_nothing_is_held_after_a_run_that_failed_or_was_not_delivered(self):
+        record = {}
+        self.job_record(lambda job_id: dict(record, id=job_id))
+        cases = ({"last_status": "error"}, {"last_status": "delivery_failed", "last_delivery_error": "refused"},
+                 {"last_status": "ok", "last_delivery_error": "refused earlier, then silent"},
+                 {"last_status": "delivery_queued"}, {"last_status": "cancelled"})
+        for bad in cases:
+            with self.subTest(bad=bad):
+                record.clear()
+                record.update(last_status="ok", last_delivery_error=None)
+                self.ctx.commands["repeats"]("reset daily_watch")
+                for _ in range(3):
+                    self.run_turn("A")
+                self.assertEqual(self.run_turn("A"), "[SILENT]")
+                record.update(bad)
+                self.assertIsNone(self.run_turn("A"))
+                self.assertEqual(self.rows()["daily_watch"]["streak"], 1)
+
+    def test_an_unreadable_job_record_holds_nothing(self):
+        for _ in range(3):
+            self.run_turn("A")
+        self.job_record(mock.Mock(side_effect=ValueError("private")))
+        self.assertIsNone(self.run_turn("A"))
+
+    def test_a_run_started_by_hand_is_delivered_and_restarts_the_streak(self):
+        def scheduled(n, instant="2026-12-28T09:00:00+00:00"):
+            self.ctx.execution = SimpleNamespace(job_id="daily_watch", execution_id=f"id-{n}",
+                                                 scheduled_instant=instant)
+            return self.run_turn("A")
+
+        for n in range(3):
+            scheduled(n)
+        self.assertEqual(scheduled(3), "[SILENT]")
+        self.assertIsNone(scheduled(4, instant=None))
+        self.settle()
+        self.assertEqual(self.rows()["daily_watch"]["streak"], 0)
+        self.assertIsNone(scheduled(5))
+
+    def test_a_reply_that_sends_a_file_is_never_held(self):
+        report = "Today's chart.\nMEDIA:/tmp/chart.png"
+        for _ in range(6):
+            self.assertIsNone(self.run_turn(report))
+
+    def test_a_briefly_busy_state_lock_does_not_lose_a_confirmed_run(self):
+        self.run_turn("A")
+        self.settle()
+        sid = "cron_daily_watch_20261121_000100"
+        self.ctx.hooks["on_session_start"](session_id=sid, platform="cron")
+        self.assertIsNone(self.ctx.hooks["transform_llm_output"](session_id=sid, platform="cron",
+                                                                 response_text="A"))
+        with (self.path.parent / ".lock").open("rb") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            self.plugin._STATE_WAIT = self.budget  # the lock opens only after the hook returns
+            self.ctx.hooks["on_session_end"](session_id=sid, platform="cron", completed=True)
+            time.sleep(0.2)
+        self.settle()
+        self.assertEqual(self.rows()["daily_watch"]["streak"], 2)
+
+    def test_jobs_ending_together_are_all_counted(self):
+        real_fsync = os.fsync
+
+        def slow_fsync(fd):
+            time.sleep(0.1)
+            real_fsync(fd)
+
+        jobs = ("one", "two", "three")
+        for job in jobs:
+            sid = f"cron_{job}_20261121_000001"
+            self.ctx.hooks["on_session_start"](session_id=sid, platform="cron")
+            self.ctx.hooks["transform_llm_output"](session_id=sid, platform="cron", response_text="A")
+        with mock.patch.object(self.plugin.core.os, "fsync", slow_fsync):
+            for job in jobs:
+                self.ctx.hooks["on_session_end"](session_id=f"cron_{job}_20261121_000001",
+                                                 platform="cron", completed=True)
+            self.settle()
+        self.assertEqual(set(self.rows()), set(jobs))
+
+    def test_a_full_disk_cannot_leave_an_old_streak_to_hide_a_later_report(self):
+        full = OSError(errno.ENOSPC, "No space left on device")
+        for label, outcome in (("failed turn", {"failed": True}), ("changed report", {})):
+            with self.subTest(label):
+                self.ctx.commands["repeats"]("reset daily_watch")
+                for _ in range(3):
+                    self.run_turn("A")
+                self.settle()
+                with mock.patch.object(self.plugin.core.os, "fsync", side_effect=full):
+                    self.assertIsNone(self.run_turn("B", **outcome))
+                    self.settle()
+                # A restart forgets everything held in memory.
+                self.ctx = FakeContext()
+                self.plugin.register(self.ctx)
+                self.assertIsNone(self.run_turn("A"))
+
+    def test_default_notice_does_not_promise_a_hold_that_is_off(self):
+        os.environ["REPEAT_PAUSE_HOLD_REPEATS"] = "off"
+        self.run_turn("A")
+        self.run_turn("A")
+        notice = self.run_turn("A")
+        self.assertIn("3 runs in a row", notice)
+        self.assertNotIn("held", notice)
+
+    def test_manifest_and_code_share_one_default_notice(self):
+        manifest = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertIn(f'default: "{self.plugin.core.DEFAULT_NOTICE}"', manifest)
+        self.assertIn(f"> {self.plugin.core.DEFAULT_NOTICE}", (ROOT / "README.md").read_text(encoding="utf-8"))
+
     def test_readme_contains_required_sections_and_scope(self):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
         for section in ("What it does", "What it stores", "Settings", "Install and test",
-                        "Not covered", "License"):
+                        "Known limits", "License"):
             self.assertIn(f"\n## {section}\n", text)
         for section in ("Disclosures", "How it was made"):
             self.assertIn(f"\n## {section}\n", text)

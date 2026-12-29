@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 from contextvars import copy_context
@@ -16,6 +17,7 @@ log = logging.getLogger(__name__)
 _clock = time.time
 _CRON_SESSION = re.compile(r"cron_(.+)_[0-9]{8}_[0-9]{6}")
 _STATE_WAIT = 0.040
+_FINISH_WAIT = 5.0  # off the hook thread
 _FILE_MUTATIONS = {"write_file", "patch"}
 _TOOL_RESULT_LIMIT = 64 * 1024
 
@@ -56,6 +58,16 @@ def _hermes_home():
     except ImportError:
         return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
     return Path(get_hermes_home())
+
+
+def _last_run_clean(job_id):
+    """False if the scheduler's record says the previous run failed or did not arrive."""
+    # Already loaded wherever cron runs; don't import the job store anywhere else.
+    jobs = sys.modules.get("cron.jobs")
+    job = jobs.get_job(job_id) if jobs is not None else None
+    if job is None:
+        return True
+    return job.get("last_status") in (None, "ok") and not job.get("last_delivery_error")
 
 
 def _integer(value):
@@ -122,30 +134,37 @@ def register(ctx):
             return operation(cancelled)
 
     def state_call(operation, *, finish=False):
-        # No backlog: a stalled filesystem costs at most one worker. Capture the
-        # run context so profile-scoped paths are still resolved off the hook thread.
+        # One storage operation at a time. A reply never queues behind a stalled one;
+        # bookkeeping waits its turn off the hook thread, so jobs that end together all
+        # get recorded. Capture the run context so profile-scoped paths still resolve.
         done, cancelled = threading.Event(), threading.Event()
+        deadline = time.monotonic() + _STATE_WAIT  # waiting for the slot and for the work share it
         context = copy_context()
         result = None
 
         def run():
             nonlocal result
             try:
-                # End-hook bookkeeping can't produce a rewrite. Let it finish off-thread
-                # even if the observer has already returned.
-                result = context.run(update_state, operation, None if finish else cancelled.is_set)
+                if finish and not storage_slot.acquire(timeout=_FINISH_WAIT):
+                    return
+                try:
+                    # End-hook bookkeeping can't produce a rewrite. Let it finish off-thread
+                    # even if the observer has already returned.
+                    result = context.run(update_state, operation, None if finish else cancelled.is_set)
+                finally:
+                    storage_slot.release()
             finally:
-                storage_slot.release()
                 done.set()
 
-        if not storage_slot.acquire(blocking=False):
+        if not finish and not storage_slot.acquire(timeout=_STATE_WAIT / 2):
             return None
         try:
             threading.Thread(target=run, name="repeat-pause-state", daemon=True).start()
         except Exception:
-            storage_slot.release()
+            if not finish:
+                storage_slot.release()
             raise
-        if done.wait(_STATE_WAIT):
+        if done.wait(max(0, deadline - time.monotonic())):
             return result
         cancelled.set()
         return None
@@ -232,7 +251,11 @@ def register(ctx):
             with lock:
                 fence(scope)
             return None
-        if kind == "failure":
+        getter = getattr(ctx, "current_cron_execution", None)
+        execution = getter() if callable(getter) else None
+        # No scheduled instant: somebody asked for this run, so they get the reply.
+        by_hand = getattr(execution, "scheduled_instant", "") is None
+        if kind == "failure" or by_hand:
             break_streak(scope)
             return None
 
@@ -240,7 +263,7 @@ def register(ctx):
             home, job = scope
             store = _store(ctx, home)
             plan = store.observe(job, response_text, cancelled=cancelled, prepare=True,
-                                 rebaseline=token is not None)
+                                 rebaseline=token is not None or not _last_run_clean(job))
             if plan is not None:
                 rewrite, previous, row = plan
                 return rewrite, (store, previous, row, token)
